@@ -47,6 +47,14 @@ class VMwareManager:
 
     def _connect_vcenter(self):
         """Connect to vCenter/ESXi and retrieve main resource object references."""
+        # Best-effort teardown of any existing (likely expired) session first,
+        # so reconnect does not leak sessions on vCenter.
+        if self.si is not None:
+            try:
+                connect.Disconnect(self.si)
+            except Exception:
+                pass
+            self.si = None
         try:
             if self.config.insecure:
                 # Connection method without SSL certificate verification
@@ -662,6 +670,314 @@ def tool_storage_vmotion(name: str):
 
 # Register the above functions as tools and resources for the MCP Server
 # Encapsulate using mcp.types.Tool and mcp.types.Resource
+# ---- Windows VM provisioning (added 2026-12-12 for OneDrive box) ----
+def _pick_host_for(net_name, ds_name, prefer=None):
+    hosts = manager.content.viewManager.CreateContainerView(
+        manager.content.rootFolder, [vim.HostSystem], True).view
+    def ok(h):
+        if h.runtime.connectionState != "connected" or h.runtime.inMaintenanceMode:
+            return False
+        return net_name in set(n.name for n in h.network) and ds_name in set(d.name for d in h.datastore)
+    cand = [h for h in hosts if ok(h)]
+    if prefer:
+        for h in cand:
+            if h.name == prefer:
+                return h
+    return cand[0] if cand else None
+
+def _find_ds(ds_name):
+    dss = manager.content.viewManager.CreateContainerView(
+        manager.content.rootFolder, [vim.Datastore], True).view
+    return next((d for d in dss if d.name == ds_name), None)
+
+def tool_upload_iso(local_path, datastore, remote_path):
+    """Upload a local ISO on this server to a datastore via the vCenter file service."""
+    _check_auth()
+    import requests, urllib.parse, os
+    try:
+        requests.packages.urllib3.disable_warnings()
+    except Exception:
+        pass
+    if not os.path.isfile(local_path):
+        raise Exception("local file not found: %s" % local_path)
+    dc = manager.datacenter_obj.name
+    host = config.vcenter_host
+    cookie = manager.si._stub.cookie
+    url = "https://%s/folder/%s?%s" % (host, urllib.parse.quote(remote_path),
+          urllib.parse.urlencode({"dcPath": dc, "dsName": datastore}))
+    size = os.path.getsize(local_path)
+    with open(local_path, "rb") as f:
+        r = requests.put(url, data=f, headers={"Cookie": cookie, "Content-Type": "application/octet-stream"}, verify=False)
+    if r.status_code not in (200, 201):
+        raise Exception("upload failed HTTP %s: %s" % (r.status_code, r.text[:200]))
+    return {"status": "uploaded", "datastore": datastore, "path": remote_path,
+            "size_bytes": size, "ds_path": "[%s] %s" % (datastore, remote_path)}
+
+def tool_create_windows_vm(name, cpu=4, memory_gb=8, disk_gb=128, datastore=None, network=None, iso_ds_path=None, prefer_host="172.27.2.108"):
+    """Create a Windows 11 VM: EFI, LSI SAS disk, E1000e NIC, CD-ROM=ISO, boot CD first. Powered off."""
+    _check_auth()
+    datastore = datastore or "NAS - 172.27.2.42"
+    network = network or "PG-101-DHCP"
+    ds = _find_ds(datastore)
+    if not ds:
+        raise Exception("datastore not found: %s" % datastore)
+    host = _pick_host_for(network, datastore, prefer=prefer_host)
+    if not host:
+        raise Exception("no connected host has network %s + datastore %s" % (network, datastore))
+    net_obj = next((n for n in host.network if n.name == network), None)
+    dev = []
+    scsi = vim.vm.device.VirtualDeviceSpec()
+    scsi.operation = vim.vm.device.VirtualDeviceSpec.Operation.add
+    scsi.device = vim.vm.device.VirtualLsiLogicSASController()
+    scsi.device.busNumber = 0
+    scsi.device.sharedBus = vim.vm.device.VirtualSCSIController.Sharing.noSharing
+    scsi.device.key = -101
+    dev.append(scsi)
+    disk = vim.vm.device.VirtualDeviceSpec()
+    disk.operation = vim.vm.device.VirtualDeviceSpec.Operation.add
+    disk.fileOperation = vim.vm.device.VirtualDeviceSpec.FileOperation.create
+    disk.device = vim.vm.device.VirtualDisk()
+    disk.device.capacityInKB = int(disk_gb) * 1024 * 1024
+    disk.device.backing = vim.vm.device.VirtualDisk.FlatVer2BackingInfo()
+    disk.device.backing.diskMode = "persistent"
+    disk.device.backing.thinProvisioned = True
+    disk.device.backing.datastore = ds
+    disk.device.controllerKey = -101
+    disk.device.unitNumber = 0
+    dev.append(disk)
+    sata = vim.vm.device.VirtualDeviceSpec()
+    sata.operation = vim.vm.device.VirtualDeviceSpec.Operation.add
+    sata.device = vim.vm.device.VirtualAHCIController()
+    sata.device.key = -102
+    sata.device.busNumber = 0
+    dev.append(sata)
+    cd = vim.vm.device.VirtualDeviceSpec()
+    cd.operation = vim.vm.device.VirtualDeviceSpec.Operation.add
+    cd.device = vim.vm.device.VirtualCdrom()
+    cd.device.controllerKey = -102
+    cd.device.unitNumber = 0
+    cd.device.key = -103
+    cd.device.backing = vim.vm.device.VirtualCdrom.IsoBackingInfo(fileName=iso_ds_path)
+    cd.device.connectable = vim.vm.device.VirtualDevice.ConnectInfo(startConnected=True, connected=True, allowGuestControl=True)
+    dev.append(cd)
+    nic = vim.vm.device.VirtualDeviceSpec()
+    nic.operation = vim.vm.device.VirtualDeviceSpec.Operation.add
+    nic.device = vim.vm.device.VirtualE1000e()
+    nic.device.deviceInfo = vim.Description(label="Network Adapter 1", summary=network)
+    if isinstance(net_obj, vim.dvs.DistributedVirtualPortgroup):
+        dvs_uuid = net_obj.config.distributedVirtualSwitch.uuid
+        nic.device.backing = vim.vm.device.VirtualEthernetCard.DistributedVirtualPortBackingInfo(
+            port=vim.dvs.PortConnection(portgroupKey=net_obj.key, switchUuid=dvs_uuid))
+    else:
+        nic.device.backing = vim.vm.device.VirtualEthernetCard.NetworkBackingInfo(network=net_obj, deviceName=network)
+    nic.device.connectable = vim.vm.device.VirtualDevice.ConnectInfo(startConnected=True, allowGuestControl=True)
+    dev.append(nic)
+    spec = vim.vm.ConfigSpec()
+    spec.name = name
+    spec.memoryMB = int(memory_gb) * 1024
+    spec.numCPUs = int(cpu)
+    spec.guestId = "windows11_64Guest"
+    spec.version = "vmx-20"
+    spec.firmware = "efi"
+    spec.bootOptions = vim.vm.BootOptions(bootOrder=[vim.vm.BootOptions.BootableCdromDevice()], efiSecureBootEnabled=False, bootDelay=3000)
+    spec.files = vim.vm.FileInfo(vmPathName="[%s]" % datastore)
+    spec.deviceChange = dev
+    vm_folder = manager.datacenter_obj.vmFolder
+    task = vm_folder.CreateVM_Task(config=spec, pool=host.parent.resourcePool, host=host)
+    while task.info.state not in [vim.TaskInfo.State.success, vim.TaskInfo.State.error]:
+        time.sleep(1)
+    if task.info.state == vim.TaskInfo.State.error:
+        raise task.info.error
+    return {"status": "created", "name": name, "host": host.name, "datastore": datastore,
+            "network": network, "cpu": cpu, "memory_gb": memory_gb, "disk_gb": disk_gb,
+            "guestId": "windows11_64Guest", "firmware": "efi", "iso": iso_ds_path,
+            "note": "Powered OFF. Power on, then drive console to install (bypass TPM/SecureBoot at the can-not-run-Windows-11 screen)."}
+
+
+
+def tool_attach_iso(name, iso_ds_path):
+    """Attach an additional CD-ROM with the given ISO to a (powered-off) VM."""
+    _check_auth()
+    vm = manager.find_vm(name)
+    if not vm:
+        raise Exception("VM not found: %s" % name)
+    devs = vm.config.hardware.device
+    sata = next((d for d in devs if isinstance(d, vim.vm.device.VirtualAHCIController)), None)
+    changes = []
+    if sata is None:
+        sc = vim.vm.device.VirtualDeviceSpec()
+        sc.operation = vim.vm.device.VirtualDeviceSpec.Operation.add
+        sc.device = vim.vm.device.VirtualAHCIController()
+        sc.device.key = -200
+        sc.device.busNumber = 1
+        changes.append(sc)
+        ckey = -200
+        used = set()
+    else:
+        ckey = sata.key
+        used = set(d.unitNumber for d in devs if getattr(d, "controllerKey", None) == ckey and getattr(d, "unitNumber", None) is not None)
+    unit = 0
+    while unit in used:
+        unit += 1
+    cd = vim.vm.device.VirtualDeviceSpec()
+    cd.operation = vim.vm.device.VirtualDeviceSpec.Operation.add
+    cd.device = vim.vm.device.VirtualCdrom()
+    cd.device.controllerKey = ckey
+    cd.device.unitNumber = unit
+    cd.device.key = -201
+    cd.device.backing = vim.vm.device.VirtualCdrom.IsoBackingInfo(fileName=iso_ds_path)
+    cd.device.connectable = vim.vm.device.VirtualDevice.ConnectInfo(startConnected=True, connected=True, allowGuestControl=True)
+    changes.append(cd)
+    spec = vim.vm.ConfigSpec()
+    spec.deviceChange = changes
+    task = vm.ReconfigVM_Task(spec=spec)
+    while task.info.state not in [vim.TaskInfo.State.success, vim.TaskInfo.State.error]:
+        time.sleep(1)
+    if task.info.state == vim.TaskInfo.State.error:
+        raise task.info.error
+    return {"status": "attached", "vm": name, "iso": iso_ds_path, "controllerKey": ckey, "unit": unit}
+
+
+
+
+def tool_vm_screenshot(name):
+    """Take a console screenshot of a running VM (no VMware Tools needed) and return it base64-encoded."""
+    _check_auth()
+    import requests, urllib.parse, base64, re as _re
+    try:
+        requests.packages.urllib3.disable_warnings()
+    except Exception:
+        pass
+    vm = manager.find_vm(name)
+    if not vm:
+        raise Exception("VM not found: %s" % name)
+    task = vm.CreateScreenshot_Task()
+    while task.info.state not in [vim.TaskInfo.State.success, vim.TaskInfo.State.error]:
+        time.sleep(1)
+    if task.info.state == vim.TaskInfo.State.error:
+        raise task.info.error
+    ds_path = task.info.result  # e.g. "[NAS - 172.27.2.42] folder/vm-1.png"
+    m = _re.match(r"^\[(.+?)\]\s+(.+)$", ds_path)
+    if not m:
+        raise Exception("unexpected screenshot path: %s" % ds_path)
+    dsname, relpath = m.group(1), m.group(2)
+    dc = manager.datacenter_obj.name
+    host = config.vcenter_host
+    cookie = manager.si._stub.cookie
+    url = "https://%s/folder/%s?%s" % (host, urllib.parse.quote(relpath),
+          urllib.parse.urlencode({"dcPath": dc, "dsName": dsname}))
+    r = requests.get(url, headers={"Cookie": cookie}, verify=False)
+    if r.status_code != 200:
+        raise Exception("download failed HTTP %s: %s" % (r.status_code, r.text[:200]))
+    try:
+        open("/home/fcp/shot.png","wb").write(r.content)
+    except Exception:
+        pass
+    out = {"status": "ok", "vm": name, "ds_path": ds_path,
+            "size_bytes": len(r.content), "saved": "/home/fcp/shot.png"}
+    if len(r.content) < 40000:
+        out["png_base64"] = base64.b64encode(r.content).decode("ascii")
+    else:
+        out["note"] = "PNG too large to inline; scp /home/fcp/shot.png"
+    return out
+
+
+
+def tool_send_keys(name, codes):
+    """Inject USB HID keystrokes into a VM console (no Tools needed).
+    codes: list of [hid_usage_code, shift_bool]. HID codes: ENTER=0x28 ESC=0x29
+    DOWN=0x51 UP=0x52 RIGHT=0x4F LEFT=0x50 TAB=0x2B SPACE=0x2C F2=0x3B."""
+    _check_auth()
+    vm = manager.find_vm(name)
+    if not vm:
+        raise Exception("VM not found: %s" % name)
+    events = []
+    for item in codes:
+        if isinstance(item, (list, tuple)):
+            hid = int(item[0]); shift = bool(item[1]) if len(item) > 1 else False
+        else:
+            hid = int(item); shift = False
+        ev = vim.UsbScanCodeSpecKeyEvent()
+        ev.usbHidCode = (hid << 16) | 7
+        if shift:
+            mod = vim.UsbScanCodeSpecModifierType()
+            mod.leftShift = True
+            ev.modifiers = mod
+        events.append(ev)
+    spec = vim.UsbScanCodeSpec()
+    spec.keyEvents = events
+    n = vm.PutUsbScanCodes(spec)
+    return {"status": "sent", "vm": name, "events": len(events), "accepted": n}
+
+
+# ---- Autostart (VM startup/shutdown on host boot) ----
+def tool_get_autostart(host=None):
+    _check_auth()
+    out = []
+    for h in _all_hosts():
+        if host and h.name != host:
+            continue
+        asm = h.configManager.autoStartManager
+        if asm is None:
+            out.append({"host": h.name, "error": "no autoStartManager"})
+            continue
+        cfg = asm.config
+        d = cfg.defaults
+        vms = []
+        for pi in (cfg.powerInfo or []):
+            vm = pi.key
+            vms.append({"vm": vm.name if vm else None,
+                        "startAction": pi.startAction, "startOrder": pi.startOrder,
+                        "startDelay": pi.startDelay, "stopAction": pi.stopAction,
+                        "stopDelay": pi.stopDelay, "waitForHeartbeat": str(pi.waitForHeartbeat)})
+        out.append({"host": h.name,
+                    "cluster": h.parent.name if h.parent else None,
+                    "master_enabled": bool(d.enabled) if d else None,
+                    "default_startDelay": d.startDelay if d else None,
+                    "default_stopDelay": d.stopDelay if d else None,
+                    "default_stopAction": d.stopAction if d else None,
+                    "vms": vms})
+    return out or f"No host matched {host}"
+
+def tool_set_autostart(name, enabled=True, start_order=-1, start_delay=-1,
+                       stop_action="guestShutdown", stop_delay=-1, wait_heartbeat=True):
+    _check_auth()
+    vm = manager.find_vm(name)
+    if not vm:
+        raise Exception(f"VM not found: {name}")
+    host = vm.runtime.host
+    if host is None:
+        raise Exception(f"VM {name} has no host")
+    asm = host.configManager.autoStartManager
+    if asm is None:
+        raise Exception(f"Host {host.name} has no autoStartManager")
+    spec = vim.host.AutoStartManager.Config()
+    sysdef = vim.host.AutoStartManager.SystemDefaults()
+    if enabled:
+        sysdef.enabled = True
+    else:
+        cur = asm.config.defaults
+        sysdef.enabled = bool(cur.enabled) if cur else False
+    spec.defaults = sysdef
+    pi = vim.host.AutoStartManager.AutoPowerInfo()
+    pi.key = vm
+    pi.startAction = "powerOn" if enabled else "none"
+    pi.startOrder = int(start_order)
+    pi.startDelay = int(start_delay)
+    pi.stopAction = stop_action
+    pi.stopDelay = int(stop_delay)
+    pi.waitForHeartbeat = "yes" if wait_heartbeat else "no"
+    spec.powerInfo = [pi]
+    try:
+        asm.ReconfigureAutostart(spec)
+    except Exception as e:
+        raise Exception(f"ReconfigureAutostart failed on host {host.name} "
+                        f"(hosts in a vSphere HA cluster disable autostart): {e}")
+    return (f"Autostart {'ENABLED' if enabled else 'disabled'} for '{vm.name}' on host {host.name} "
+            f"(startAction={pi.startAction}, order={pi.startOrder}, stopAction={pi.stopAction}); "
+            f"host master switch enabled={spec.defaults.enabled}.")
+
+
 tools = {
     "authenticate": types.Tool(
         name="authenticate",
@@ -752,7 +1068,14 @@ tools = {
     "addNic": types.Tool(name="addNic", description="Add a vmxnet3 NIC on the given network (portgroup must exist on the VM's host)", inputSchema={"type":"object","properties":{"name":{"type":"string"},"network":{"type":"string"}},"required":["name","network"]}),
     "setVmNetwork": types.Tool(name="setVmNetwork", description="Repoint the VM's NIC(s) to another portgroup/network on its host", inputSchema={"type":"object","properties":{"name":{"type":"string"},"network":{"type":"string"}},"required":["name","network"]}),
     "storageVMotion": types.Tool(name="storageVMotion", description="In-place storage vMotion (thin rewrite, same datastore); returns a task_id, poll with taskStatus", inputSchema={"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}),
-    "taskStatus": types.Tool(name="taskStatus", description="Check a long-running vCenter task (clone/storageVMotion) by its task_id: state, progress %, error", inputSchema={"type":"object","properties":{"task_id":{"type":"string"}},"required":["task_id"]})
+    "taskStatus": types.Tool(name="taskStatus", description="Check a long-running vCenter task (clone/storageVMotion) by its task_id: state, progress %, error", inputSchema={"type":"object","properties":{"task_id":{"type":"string"}},"required":["task_id"]}),
+    "uploadISO": types.Tool(name="uploadISO", description="Upload a local ISO file on the MCP server host to a datastore via the vCenter file service", inputSchema={"type":"object","properties":{"local_path":{"type":"string"},"datastore":{"type":"string"},"remote_path":{"type":"string"}},"required":["local_path","datastore","remote_path"]}),
+    "createWindowsVM": types.Tool(name="createWindowsVM", description="Create a Windows 11 VM (EFI, LSI SAS disk, E1000e NIC, CD-ROM=ISO, boot CD first). Powered off; drive console to install.", inputSchema={"type":"object","properties":{"name":{"type":"string"},"cpu":{"type":"integer"},"memory_gb":{"type":"integer"},"disk_gb":{"type":"integer"},"datastore":{"type":"string"},"network":{"type":"string"},"iso_ds_path":{"type":"string"},"prefer_host":{"type":"string"}},"required":["name","iso_ds_path"]}),
+    "attachISO": types.Tool(name="attachISO", description="Attach an additional CD-ROM with the given ISO to a powered-off VM", inputSchema={"type":"object","properties":{"name":{"type":"string"},"iso_ds_path":{"type":"string"}},"required":["name","iso_ds_path"]}),
+    "vmScreenshot": types.Tool(name="vmScreenshot", description="Take a console screenshot of a running VM (framebuffer, no Tools needed); returns PNG base64", inputSchema={"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}),
+    "sendKeys": types.Tool(name="sendKeys", description="Inject USB HID keystrokes to a VM console (no Tools needed). codes=list of [hid,shift]. ENTER=40 DOWN=81 UP=82 ESC=41 TAB=43 SPACE=44", inputSchema={"type":"object","properties":{"name":{"type":"string"},"codes":{"type":"array","items":{"type":"array","items":{"type":"integer"}}}},"required":["name","codes"]}),
+    "getAutostart": types.Tool(name="getAutostart", description="Read VM auto-start-on-boot (Startup/Shutdown) config per ESXi host: master switch + per-VM start order/action. host optional (all hosts if omitted).", inputSchema={"type":"object","properties":{"host":{"type":"string"}}}),
+    "setAutostart": types.Tool(name="setAutostart", description="Enable/disable auto-start-on-host-boot for a VM on its ESXi host (also turns the host master switch on). startAction=powerOn when enabled. Fails on hosts in a vSphere HA cluster (HA disables autostart).", inputSchema={"type":"object","properties":{"name":{"type":"string"},"enabled":{"type":"boolean"},"start_order":{"type":"integer"},"start_delay":{"type":"integer"},"stop_action":{"type":"string"},"stop_delay":{"type":"integer"},"wait_heartbeat":{"type":"boolean"}},"required":["name"]})
 }
 resources = {
     "vmStats": types.Resource(
@@ -811,7 +1134,22 @@ _TOOL_DISPATCH = {
     "setVmNetwork":   lambda a: tool_set_vm_network(**a),
     "storageVMotion": lambda a: tool_storage_vmotion(**a),
     "taskStatus":     lambda a: tool_task_status(**a),
+    "uploadISO":      lambda a: tool_upload_iso(**a),
+    "createWindowsVM": lambda a: tool_create_windows_vm(**a),
+    "attachISO":      lambda a: tool_attach_iso(**a),
+    "vmScreenshot":   lambda a: tool_vm_screenshot(**a),
+    "sendKeys":       lambda a: tool_send_keys(**a),
+    "getAutostart":   lambda a: tool_get_autostart(**a),
+    "setAutostart":   lambda a: tool_set_autostart(**a),
 }
+
+def _is_session_lost(e):
+    """True when the error means the vCenter session expired or was dropped."""
+    if isinstance(e, vim.fault.NotAuthenticated):
+        return True
+    s = str(e).lower()
+    return "not authenticated" in s or "session is not authenticated" in s
+
 
 @mcp_server.call_tool()
 async def _handle_call_tool(name, arguments):
@@ -819,9 +1157,16 @@ async def _handle_call_tool(name, arguments):
     fn = _TOOL_DISPATCH.get(name)
     if fn is None:
         return [types.TextContent(type="text", text=f"Unknown tool: {name}")]
+    loop = asyncio.get_running_loop()
     try:
-        loop = asyncio.get_running_loop()
-        result = await loop.run_in_executor(None, fn, arguments)
+        try:
+            result = await loop.run_in_executor(None, fn, arguments)
+        except Exception as e:
+            if not _is_session_lost(e):
+                raise
+            logging.warning("vCenter session lost; reconnecting and retrying once")
+            await loop.run_in_executor(None, manager._connect_vcenter)
+            result = await loop.run_in_executor(None, fn, arguments)
     except Exception as e:
         return [types.TextContent(type="text", text=f"Error: {e}")]
     if not isinstance(result, str):
